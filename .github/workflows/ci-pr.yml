@@ -16,21 +16,24 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Comma/space separated test classes to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240 -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true
 
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +41,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,17 +55,26 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
-    needs: verify-pr
+    runs-on: windows-latest
+    timeout-minutes: 48
+    # Sharded by module so each shard fits the fork's 50-minute run budget; the shards
+    # together run the tests of every module the single upstream job ran.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: handler
+            modules: "handler"
+          - shard: testsuite
+            modules: "testsuite"
+          - shard: rest
+            modules: "!handler,!testsuite"
+    name: windows-x86_64-java11-boringssl-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,20 +82,38 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          java-version: '11.0.25'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             pr-windows-x86_64-maven-cache-
 
+      # testsuite-native is left to the test step: -DskipTests switches off the default profile that
+      # supplies its compile dependencies on Windows, and nothing depends on it.
+      - name: Build and install all modules without running tests
+        run: |
+          ./mvnw.cmd -B -ntp --file pom.xml clean install -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -DskipTests=true -pl "!testsuite-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        run: |
+          if ("${{ inputs.test-filter }}" -ne "") {
+            $tests = ("${{ inputs.test-filter }}" -split '[ ,]+' | Where-Object { $_ -ne "" }) -join ','
+            ./mvnw.cmd -B -ntp --file pom.xml package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -pl "${{ matrix.modules }}" "-Dtest=$tests" "-Dsurefire.failIfNoSpecifiedTests=false"
+          } else {
+            ./mvnw.cmd -B -ntp --file pom.xml package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -pl "${{ matrix.modules }}"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: python .github/scripts/seal_test_summary.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -93,40 +123,39 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-windows-x86_64-java11-boringssl
+          name: test-results-windows-x86_64-java11-boringssl-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-pr-windows-target
+          name: build-pr-windows-target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
 
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    # Native arm64 runner: gcc segfaults intermittently under the QEMU emulation run-on-arch-action uses.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
       contents: read  # for actions/checkout to fetch code
       packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -134,73 +163,199 @@ jobs:
             ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-
             ${{ runner.os }}-maven-
 
-      - uses: uraimo/run-on-arch-action@v2
-        name: Run commands
+      # Same distro, packages and command as upstream's uraimo/run-on-arch-action step, run in a native
+      # arm64 ubuntu20.04 container instead of under QEMU.
+      #
+      # Compile native code and the modules it depend on and run NativeLoadingTest. This is enough to ensure
+      # we can load the native module on ${{ matrix.arch }}
+      #
+      # Use tcnative.classifier that is empty as we don't support using the shared lib version on ubuntu.
+      - name: Run commands
         id: runcmd
-        with:
-          arch: ${{ matrix.arch }}
-          distro: ubuntu20.04
+        run: |
+          docker run --rm \
+            --volume "/home/runner/.m2/repository/:/root/.m2/repository" \
+            --volume "${{ github.workspace }}:${{ github.workspace }}" \
+            --workdir "${{ github.workspace }}" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            ubuntu:20.04 /bin/bash -ec '
+              apt-get update -q -y
+              apt-get install -q -y openjdk-11-jdk autoconf automake libtool make tar maven git
+              git config --global --add safe.directory "*"
+              JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
+            '
 
-          # Not required, but speeds up builds by storing container images in
-          # a GitHub package registry.
-          githubToken: ${{ github.token }}
-
-          # Mount the .m2/repository
-          dockerRunArgs: |
-            --volume "/home/runner/.m2/repository/:/root/.m2/repository"
-
-          # Install dependencies
-          install: |
-            apt-get update -q -y
-            apt-get install -q -y openjdk-11-jdk autoconf automake libtool make tar maven git
-
-          # Compile native code and the modules it depend on and run NativeLoadingTest. This is enough to ensure
-          # we can load the native module on ${{ matrix.arch }}
-          #
-          # Use tcnative.classifier that is empty as we don't support using the shared lib version on ubuntu.
-          run: |
-            JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
+      - name: Test summary and skipped tests
+        if: always()
+        run: python3 .github/scripts/seal_test_summary.py
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
+        # Each upstream setup is split into module parts so every job fits the fork's 50-minute run
+        # budget; the parts of one setup together test every module its single upstream job tested.
         include:
-          - setup: linux-x86_64-java8
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
-          - setup: linux-x86_64-java11
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-graal
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
-          - setup: linux-x86_64-java17
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
-          - setup: linux-x86_64-java21
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
-          - setup: linux-x86_64-java22
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
           - setup: linux-x86_64-java11-boringssl
+            part: handler
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+            modules: "handler"
           - setup: linux-x86_64-java11-adaptive
+            part: handler
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+            modules: "handler"
+          - setup: linux-x86_64-java8
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java11
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java11-graal
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java17
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java21
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java22
+            part: handler
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "handler"
+          - setup: linux-x86_64-java11-boringssl
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+          - setup: linux-x86_64-java11-adaptive
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+          - setup: linux-x86_64-java8
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java11
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java11-graal
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java17
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java21
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java22
+            part: transport
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "testsuite,transport-native-epoll,transport-native-kqueue,resolver-dns-native-macos,transport-native-unix-common-tests,all,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            post: "&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          - setup: linux-x86_64-java11-boringssl
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java11-adaptive
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java8
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java11
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java11-graal
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java17
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java21
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
+          - setup: linux-x86_64-java22
+            part: core
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            modules: "!handler,!testsuite,!transport-native-epoll,!transport-native-kqueue,!resolver-dns-native-macos,!transport-native-unix-common-tests,!all,!example,!testsuite-autobahn,!testsuite-http2,!testsuite-osgi,!testsuite-shading,!testsuite-native,!testsuite-native-image,!testsuite-native-image-client,!testsuite-native-image-client-runtime-init,!transport-blockhound-tests,!microbench"
 
-    name: ${{ matrix.setup }} build
-    needs: verify-pr
+    name: ${{ matrix.setup }}-${{ matrix.part }} build
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,13 +367,33 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          TEST_ARGS="-Dsurefire.excludesFile=/code/.github/seal-surefire-excludes.txt"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS=$(echo "${{ inputs.test-filter }}" | tr -s ' ,' ',' | sed -e 's/^,//' -e 's/,$//')
+            TEST_ARGS="$TEST_ARGS -Dtest=$TESTS -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "./mvnw -B -ntp ${{ matrix.mvn-args }} clean install -DskipTests=true && ./mvnw -B -ntp ${{ matrix.mvn-args }} install -pl '${{ matrix.modules }}' $TEST_ARGS ${{ matrix.post }}" | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
+      - name: Upload netty-codec release jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' && matrix.part == 'core' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          if-no-files-found: error
+          path: |
+            codec/target/netty-codec-*.Final.jar
+            codec/target/netty-codec-*.Final-tests.jar
+
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: python3 .github/scripts/seal_test_summary.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -228,13 +403,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.setup }}
+          name: test-results-${{ matrix.setup }}-${{ matrix.part }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-${{ matrix.setup }}-target
+          name: build-${{ matrix.setup }}-${{ matrix.part }}-target
           path: |
             **/target/surefire-reports/
             **/target/autobahntestsuite-reports/

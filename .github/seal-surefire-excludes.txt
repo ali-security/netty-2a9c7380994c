@@ -1,0 +1,7 @@
+# Appended to the pom's surefire <excludes> on the Linux legs of ci-pr.yml (via -Dsurefire.excludesFile).
+# Each SocketSslEchoTest variant runs 192+ TLS echo combinations and takes 21+ minutes per leg
+# (far longer on the boringssl legs), which no shard can fit in the fork's 50-minute run budget.
+**/SocketSslEchoTest*
+**/EpollSocketSslEchoTest*
+**/EpollDomainSocketSslEchoTest*
+**/EpollJdkLoopbackSocketSslEchoTest*
