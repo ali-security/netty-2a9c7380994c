@@ -16,7 +16,9 @@
 package io.netty.handler.codec.compression;
 
 import com.github.luben.zstd.Zstd;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
+import org.junit.jupiter.api.Test;
 
 
 public class ZstdDecoderTest extends AbstractDecoderTest {
@@ -27,6 +29,13 @@ public class ZstdDecoderTest extends AbstractDecoderTest {
     @Override
     public EmbeddedChannel createChannel() {
         return new EmbeddedChannel(new ZstdDecoder());
+    }
+
+    @Test
+    public void testDecompressionOfReadOnlyHeapBuffer() throws Exception {
+        // A read-only heap buffer is neither direct nor array-backed.
+        testDecompression(WRAPPED_BYTES_LARGE.duplicate(),
+                Unpooled.wrappedBuffer(compressedBytesLarge).asReadOnly());
     }
 
     @Override
